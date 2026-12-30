@@ -30,6 +30,8 @@ export interface ProcessCommentJob {
   commenterName?: string;
   mediaId: string;
   requeueAttempt?: number;
+  // When the comment was written (ms). Whoever waits for a slot is ordered by it.
+  commentedAt?: number;
   // Which path enqueued this comment. Recorded in the shared ProcessedComment
   // dedup store so the reconciler can tell webhook- from polling-caught comments.
   source?: CommentSource;

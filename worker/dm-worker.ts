@@ -1,6 +1,7 @@
 import { createDMWorker } from "@/lib/queue/dm-worker";
 import { recordWorkerHeartbeat } from "@/lib/ops/worker-health";
 import { reconcileComments } from "@/lib/polling/comment-reconciler";
+import { releaseWaitingComments } from "@/lib/queue/waiting-room";
 import os from "node:os";
 
 const worker = createDMWorker();
@@ -43,10 +44,28 @@ async function poll() {
 setTimeout(() => void poll(), 10_000);
 const pollTimer = setInterval(() => void poll(), POLL_INTERVAL_MS);
 
+// Whoever is waiting for a slot goes out as soon as there is one.
+const WAITING_ROOM_INTERVAL_MS = 20_000;
+let releasing = false;
+async function release() {
+  if (releasing) return;
+  releasing = true;
+  try {
+    await releaseWaitingComments();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unknown error";
+    console.error("[DM Worker] Waiting room failed:", message);
+  } finally {
+    releasing = false;
+  }
+}
+const releaseTimer = setInterval(() => void release(), WAITING_ROOM_INTERVAL_MS);
+
 async function shutdown(signal: string) {
   console.log(`[DM Worker] ${signal} received, closing worker`);
   clearInterval(heartbeatTimer);
   clearInterval(pollTimer);
+  clearInterval(releaseTimer);
   await worker.close();
   process.exit(0);
 }

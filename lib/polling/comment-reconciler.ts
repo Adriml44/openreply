@@ -33,6 +33,7 @@
 
 import { prisma } from "@/lib/db/client";
 import { getDMQueue } from "@/lib/queue/client";
+import { MAX_DM_ATTEMPTS, waitingAmong } from "@/lib/queue/waiting-room";
 import {
   getRecentMediaComments,
   getUserMedia,
@@ -239,22 +240,32 @@ async function sweepCampaign(
     // reply, the completion signal is publicReplySentAt (a DM alone is not
     // enough — the reply still has to land); otherwise a SENT DM is enough. This
     // is what lets a comment whose DM sent but whose public reply failed come
-    // back and retry the reply.
+    // back and retry the reply. Comments we decided not to answer (same person
+    // twice, too late, too many failures) are finished as well, and the ones in
+    // the waiting room already have someone taking care of them: sending either
+    // back to the queue would jump the cap or answer the same person again.
     const handled = await prisma.dmLog.findMany({
       where: {
         automationId: automation.id,
         commentId: { in: needsAction.map((c) => c.id) },
-        ...(automation.publicReplyEnabled
-          ? { publicReplySentAt: { not: null } }
-          : { status: "SENT" }),
+        OR: [
+          automation.publicReplyEnabled
+            ? { publicReplySentAt: { not: null } }
+            : { status: "SENT" },
+          { status: { in: ["SKIPPED_DEDUP", "SKIPPED_RATE_LIMIT", "SKIPPED_PLAN_LIMIT"] } },
+          { status: "FAILED", attempts: { gte: MAX_DM_ATTEMPTS } },
+        ],
       },
       select: { commentId: true },
     });
     const handledSet = new Set(handled.map((h) => h.commentId));
+    const waiting = publicOnly
+      ? new Set<string>()
+      : await waitingAmong(account.instagramId, mediaId, needsAction.map((c) => c.id));
 
     // Oldest first, so whoever commented earliest gets answered first, capped.
     const fresh = needsAction
-      .filter((c) => !handledSet.has(c.id))
+      .filter((c) => !handledSet.has(c.id) && !waiting.has(c.id))
       .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))
       .slice(0, MAX_NEW_PER_SWEEP);
 
@@ -271,6 +282,7 @@ async function sweepCampaign(
         commenterId: c.from!.id,
         commenterName: c.from?.username,
         mediaId,
+        commentedAt: Date.parse(c.timestamp) || Date.now(),
         source: "POLLING",
       }, publicOnly || isAnonymousCommenter(c.from!.id)
         // Public replies (Threads, YouTube, unnamed Facebook commenters) go out spread over a few minutes, like a person answering.

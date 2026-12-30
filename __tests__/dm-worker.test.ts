@@ -12,6 +12,11 @@ const {
   mockDecryptToken,
   mockMatchKeywords,
   mockReserveDMSlot,
+  mockPauseDMs,
+  mockNoteDMFailure,
+  mockClearDMFailures,
+  mockParkComment,
+  mockSendCommentReply,
   mockQueueAdd,
   mockReserveWorkspaceDMSend,
   mockReleaseWorkspaceDMReservation,
@@ -45,6 +50,11 @@ const {
   mockDecryptToken: vi.fn(),
   mockMatchKeywords: vi.fn(),
   mockReserveDMSlot: vi.fn(),
+  mockPauseDMs: vi.fn(),
+  mockNoteDMFailure: vi.fn(),
+  mockClearDMFailures: vi.fn(),
+  mockParkComment: vi.fn(),
+  mockSendCommentReply: vi.fn(),
   mockQueueAdd: vi.fn(),
   mockReserveWorkspaceDMSend: vi.fn(),
   mockReleaseWorkspaceDMReservation: vi.fn(),
@@ -62,7 +72,7 @@ vi.mock("@/lib/meta/client", () => ({
   sendDirectMessageWithButton: mockSendDirectMessageWithButton,
   sendDirectMessage: mockSendDirectMessage,
   sendDirectMessageWithLinkButton: mockSendDirectMessageWithLinkButton,
-  sendCommentReply: vi.fn(),
+  sendCommentReply: mockSendCommentReply,
   MetaApiError: class MetaApiError extends Error {
     code: number;
     constructor(
@@ -96,6 +106,15 @@ vi.mock("@/lib/utils/keyword-matcher", () => ({
 
 vi.mock("@/lib/utils/rate-limiter", () => ({
   reserveDMSlot: mockReserveDMSlot,
+  pauseDMs: mockPauseDMs,
+  noteDMFailure: mockNoteDMFailure,
+  clearDMFailures: mockClearDMFailures,
+  dmCaps: () => ({ hour: 30, day: 200, spread: true }),
+}));
+
+vi.mock("@/lib/queue/waiting-room", () => ({
+  parkComment: mockParkComment,
+  MAX_DM_ATTEMPTS: 3,
 }));
 
 vi.mock("@/lib/billing/usage", () => ({
@@ -131,6 +150,7 @@ vi.mock("bullmq", () => {
 });
 
 import { createDMWorker } from "../lib/queue/dm-worker";
+import { RateLimitError, TokenExpiredError } from "../lib/meta/client";
 
 const usagePeriodStart = new Date("2026-05-01T00:00:00.000Z");
 
@@ -242,15 +262,10 @@ beforeEach(() => {
     limit: 2000,
     periodStart: usagePeriodStart,
   });
-  mockReserveDMSlot.mockResolvedValue({
-    allowed: true,
-    currentCount: 11,
-    remainingDMs: 179,
-    shouldRequeue: false,
-    requeueDelayMs: 0,
-    shouldSkip: false,
-    reserved: true,
-  });
+  mockReserveDMSlot.mockResolvedValue(true);
+  mockNoteDMFailure.mockResolvedValue(false);
+  mockClearDMFailures.mockResolvedValue(undefined);
+  mockSendCommentReply.mockResolvedValue({ id: "reply_001" });
   mockReleaseWorkspaceDMReservation.mockResolvedValue({ count: 1 });
   mockSendPrivateReply.mockResolvedValue({
     recipient_id: "commenter_999",
@@ -311,7 +326,7 @@ describe("DM Worker — Full Pipeline", () => {
       true
     );
     expect(mockReserveWorkspaceDMSend).toHaveBeenCalledWith("workspace_123");
-    expect(mockReserveDMSlot).toHaveBeenCalledWith("ig_456", 0);
+    expect(mockReserveDMSlot).toHaveBeenCalledWith("ig_456");
     expect(mockDecryptToken).toHaveBeenCalledWith("encrypted_token_abc");
     expect(mockSendPrivateReply).toHaveBeenCalledWith(
       "decrypted_token",
@@ -385,16 +400,8 @@ describe("DM Worker — Full Pipeline", () => {
     );
   });
 
-  it("should requeue and release monthly usage when rate limited", async () => {
-    mockReserveDMSlot.mockResolvedValue({
-      allowed: false,
-      currentCount: 190,
-      remainingDMs: 0,
-      shouldRequeue: true,
-      requeueDelayMs: 1800000,
-      shouldSkip: false,
-      reserved: false,
-    });
+  it("should wait for its turn, and give the monthly usage back, when there is no slot", async () => {
+    mockReserveDMSlot.mockResolvedValue(false);
 
     const processor = getProcessor();
     await processor(createMockJob());
@@ -404,42 +411,26 @@ describe("DM Worker — Full Pipeline", () => {
       usagePeriodStart
     );
     expect(mockSendPrivateReply).not.toHaveBeenCalled();
-    expect(mockQueueAdd).toHaveBeenCalledWith(
-      "process-comment",
+    expect(mockParkComment).toHaveBeenCalledWith(
+      expect.objectContaining({ commentId: "comment_555", mediaId: "media_101" })
+    );
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
       expect.objectContaining({
-        commentId: "comment_555",
-        requeueAttempt: 1,
-      }),
-      expect.objectContaining({
-        delay: 1800000,
-        jobId: "comment_ig_456_comment_555_retry_1",
+        data: expect.objectContaining({
+          status: "PENDING",
+          errorMessage: "Waiting for its turn (up to 30 an hour and 200 a day)",
+        }),
       })
     );
   });
 
-  it("should skip with SKIPPED_RATE_LIMIT after max requeue attempts", async () => {
-    mockReserveDMSlot.mockResolvedValue({
-      allowed: false,
-      currentCount: 190,
-      remainingDMs: 0,
-      shouldRequeue: false,
-      requeueDelayMs: 0,
-      shouldSkip: true,
-      reserved: false,
-    });
+  it("should give up on a comment that already failed three times", async () => {
+    mockPrisma.dmLog.findUnique.mockResolvedValue({ id: "log", status: "FAILED", attempts: 3 });
 
     const processor = getProcessor();
     await processor(createMockJob());
 
-    expect(mockReleaseWorkspaceDMReservation).toHaveBeenCalledWith(
-      "workspace_123",
-      usagePeriodStart
-    );
-    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({ status: "SKIPPED_RATE_LIMIT" }),
-      })
-    );
+    expect(mockReserveDMSlot).not.toHaveBeenCalled();
     expect(mockSendPrivateReply).not.toHaveBeenCalled();
   });
 
@@ -837,6 +828,90 @@ describe("DM Worker — anti-spam cooldown", () => {
     expect(mockPrisma.dmLog.create).toHaveBeenCalledWith(
       expect.objectContaining({ data: expect.objectContaining({ status: "SKIPPED_DEDUP" }) })
     );
+  });
+});
+
+describe("DM Worker — the public reply never promises a message that did not go out", () => {
+  const withPublicReply = {
+    ...mockAutomation,
+    publicReplyEnabled: true,
+    publicReplyMessages: ["Te lo he mandado por privado"],
+  };
+  beforeEach(() => mockPrisma.automation.findMany.mockResolvedValue([withPublicReply]));
+
+  it("posts it after the private message", async () => {
+    await getProcessor()(createMockJob());
+
+    expect(mockSendCommentReply).toHaveBeenCalledTimes(1);
+    expect(mockSendPrivateReply.mock.invocationCallOrder[0]).toBeLessThan(
+      mockSendCommentReply.mock.invocationCallOrder[0]
+    );
+  });
+
+  it("says nothing while the comment waits for its turn", async () => {
+    mockReserveDMSlot.mockResolvedValue(false);
+    await getProcessor()(createMockJob());
+    expect(mockSendCommentReply).not.toHaveBeenCalled();
+  });
+
+  it("says nothing when the private message fails", async () => {
+    mockSendPrivateReply.mockRejectedValue(new Error("API Error"));
+    await expect(getProcessor()(createMockJob())).rejects.toThrow("API Error");
+    expect(mockSendCommentReply).not.toHaveBeenCalled();
+  });
+
+  it("does not send the message again when only the public reply was missing", async () => {
+    mockPrisma.dmLog.findUnique.mockResolvedValue({ id: "log", status: "SENT", attempts: 0, publicReplySentAt: null });
+    await getProcessor()(createMockJob());
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    expect(mockSendCommentReply).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not fail a delivered message because the public reply failed", async () => {
+    mockSendCommentReply.mockRejectedValue(new Error("Comment not found"));
+    await getProcessor()(createMockJob());
+    expect(mockPrisma.dmLog.update).not.toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: "FAILED" }) })
+    );
+  });
+});
+
+describe("DM Worker — Instagram refuses messages", () => {
+  const block = () => new (RateLimitError as unknown as new (m: string) => Error)("blocked");
+
+  it("stops the account and keeps the comment waiting", async () => {
+    mockSendPrivateReply.mockRejectedValue(block());
+    await getProcessor()(createMockJob());
+
+    expect(mockPauseDMs).toHaveBeenCalledWith("ig_456");
+    expect(mockParkComment).toHaveBeenCalledTimes(1);
+    expect(mockReleaseWorkspaceDMReservation).toHaveBeenCalled();
+    expect(mockPrisma.operationalEvent.create).toHaveBeenCalled();
+  });
+
+  it("stops after several refusals in a row even if Instagram does not say why", async () => {
+    mockNoteDMFailure.mockResolvedValue(true);
+    mockSendPrivateReply.mockRejectedValue(new Error("Unknown error"));
+    await getProcessor()(createMockJob());
+    expect(mockPauseDMs).toHaveBeenCalledWith("ig_456");
+    expect(mockParkComment).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not take a problem with one person or an expired token for a block", async () => {
+    mockNoteDMFailure.mockResolvedValue(true);
+    for (const error of [
+      new Error("The comment is invalid for a private reply"),
+      new (TokenExpiredError as unknown as new (m: string) => Error)("expired"),
+    ]) {
+      mockSendPrivateReply.mockRejectedValue(error);
+      await expect(getProcessor()(createMockJob())).rejects.toThrow();
+    }
+    expect(mockPauseDMs).not.toHaveBeenCalled();
+  });
+
+  it("forgets earlier refusals once a message is delivered", async () => {
+    await getProcessor()(createMockJob());
+    expect(mockClearDMFailures).toHaveBeenCalledWith("ig_456");
   });
 });
 
