@@ -1,25 +1,35 @@
 /**
  * Rate Limiter
  *
- * Redis-based rate limiter for Instagram private replies.
+ * Decides when an account may start another private conversation (the private
+ * reply to a comment).
  *
- * The cap matches Meta's documented limit for this exact call: 750 private
- * replies per hour per Instagram professional account, for comments on posts
- * and reels. Exceeding it risks 429s and app-level restrictions, so the worker
- * requeues rather than pushing through.
+ * Meta documents a ceiling of 750 private replies per hour per account, but
+ * staying under it does not keep an account safe: Instagram can block messaging
+ * on accounts that send far fewer, when a viral "comment X and I'll send it" reel
+ * sets off hundreds of near-identical messages. So Instagram gets its own, much
+ * lower caps, and the sends are spread out instead of leaving in a burst.
  * https://developers.facebook.com/docs/graph-api/overview/rate-limiting/
  *
- * Note this is a hard ceiling with no headroom. If Meta throttles before the
- * documented limit, or other calls on the same account share the bucket, lower
- * this value.
+ * Meta publishes no "safe" number. 30 an hour and 200 a day are the caps this app
+ * already uses on Threads; IG_DM_MAX_PER_HOUR and IG_DM_MAX_PER_DAY change them.
+ *
+ * Whoever does not get a slot waits (lib/queue/waiting-room.ts), nothing is lost
+ * right away. Replies to someone who tapped a button or wrote first do not count.
  */
 
+import { randomUUID } from "node:crypto";
 import Redis from "ioredis";
+import { platformOf } from "@/lib/social/ids";
 
-const RATE_LIMIT_MAX = 750; // private replies per hour, per Meta's documented cap
-const RATE_LIMIT_WINDOW = 3600; // 1 hour in seconds
-const REQUEUE_DELAY_MS = 30 * 60 * 1000; // 30 minutes
-const MAX_REQUEUE_ATTEMPTS = 3;
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+const META_HOURLY_LIMIT = 750;
+/** How long an account stays quiet after Instagram refuses its messages. */
+export const DM_PAUSE_MS = 12 * HOUR_MS;
+/** This many refusals in a row, with no message delivered in between, is a block. */
+export const DM_FAILURES_TO_PAUSE = 5;
+const LOCK_MS = 5000;
 
 let redis: Redis | null = null;
 
@@ -32,17 +42,100 @@ function getRedis(): Redis {
   return redis;
 }
 
-export interface RateLimitResult {
-  allowed: boolean;
-  currentCount: number;
-  remainingDMs: number;
-  shouldRequeue: boolean;
-  requeueDelayMs: number;
-  shouldSkip: boolean;
-  reserved: boolean;
+function capFromEnv(name: string, fallback: number): number {
+  const value = Math.floor(Number(process.env[name]));
+  return value >= 1 ? value : fallback;
 }
 
-const RESERVE_DM_SLOT_SCRIPT = `
+/** `spread`: one at a time with a pause in between, instead of all at once. */
+export function dmCaps(accountId: string): { hour: number; day: number; spread: boolean } {
+  if (platformOf(accountId) !== "INSTAGRAM") {
+    return { hour: META_HOURLY_LIMIT, day: META_HOURLY_LIMIT * 24, spread: false };
+  }
+  return {
+    hour: Math.min(META_HOURLY_LIMIT, capFromEnv("IG_DM_MAX_PER_HOUR", 30)),
+    day: capFromEnv("IG_DM_MAX_PER_DAY", 200),
+    spread: true,
+  };
+}
+
+const sentKey = (accountId: string) => `dm:sent:${accountId}`; // sorted set: when each one went out
+const nextKey = (accountId: string) => `dm:next:${accountId}`; // not before this moment
+const pauseKey = (accountId: string) => `dm:pause:${accountId}`;
+const failuresKey = (accountId: string) => `dm:failures:${accountId}`;
+
+/** How many private replies could go out right now. Looks, takes nothing. */
+export async function freeDMSlots(accountId: string, now = Date.now()): Promise<number> {
+  const client = getRedis();
+  const caps = dmCaps(accountId);
+  await client.zremrangebyscore(sentKey(accountId), "-inf", now - DAY_MS);
+  const [paused, next, lastDay, lastHour] = await Promise.all([
+    client.get(pauseKey(accountId)),
+    client.get(nextKey(accountId)),
+    client.zcard(sentKey(accountId)),
+    client.zcount(sentKey(accountId), `(${now - HOUR_MS}`, "+inf"),
+  ]);
+  if (Math.max(Number(paused ?? 0), Number(next ?? 0)) > now) return 0;
+  const free = Math.max(0, Math.min(caps.hour - lastHour, caps.day - lastDay));
+  return caps.spread ? Math.min(free, 1) : free;
+}
+
+/**
+ * Take a slot to send one private reply now. The hour and the day are the last
+ * 60 minutes and the last 24 hours, not clock hours: there is no moment at which
+ * the counter resets and lets two bursts through back to back.
+ *
+ * The worker handles several comments at once, so reading and taking happen
+ * under a lock. If the lock does not come, the answer is no: the comment waits.
+ */
+export async function reserveDMSlot(accountId: string): Promise<boolean> {
+  const client = getRedis();
+  const lock = `dm:lock:${accountId}`;
+  const mine = randomUUID();
+  let locked = false;
+  for (let i = 0; i < 40 && !locked; i++) {
+    locked = (await client.set(lock, mine, "PX", LOCK_MS, "NX")) === "OK";
+    if (!locked) await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  if (!locked) return false;
+
+  try {
+    const now = Date.now();
+    if ((await freeDMSlots(accountId, now)) < 1) return false;
+    await client.zadd(sentKey(accountId), now, `${now}:${mine}`);
+    await client.pexpire(sentKey(accountId), DAY_MS);
+    const { hour, spread } = dmCaps(accountId);
+    if (spread) {
+      // Between half and all of an even share of the hour, never the same gap.
+      const gap = Math.round((HOUR_MS / hour) * (0.5 + Math.random() / 2));
+      await client.set(nextKey(accountId), String(now + gap), "PX", gap);
+    }
+    return true;
+  } finally {
+    if ((await client.get(lock)) === mine) await client.del(lock);
+  }
+}
+
+/** Instagram is refusing messages: stop insisting for a while. */
+export async function pauseDMs(accountId: string): Promise<void> {
+  await getRedis().set(pauseKey(accountId), String(Date.now() + DM_PAUSE_MS), "PX", DM_PAUSE_MS);
+}
+
+/**
+ * Count a refusal; true when there are enough in a row to call it a block. The
+ * count is only cleared by a delivered message, so when the pause ends a single
+ * new refusal is enough to pause again.
+ */
+export async function noteDMFailure(accountId: string): Promise<boolean> {
+  return (await getRedis().incr(failuresKey(accountId))) >= DM_FAILURES_TO_PAUSE;
+}
+
+export async function clearDMFailures(accountId: string): Promise<void> {
+  await getRedis().del(failuresKey(accountId));
+}
+
+/** Take one slot of a counter that expires by itself: {taken, count, left}. */
+const RESERVE_SLOT_SCRIPT = `
 local current = tonumber(redis.call("GET", KEYS[1]) or "0")
 local max = tonumber(ARGV[1])
 local ttl = tonumber(ARGV[2])
@@ -64,166 +157,6 @@ function toScriptNumber(value: unknown): number {
   if (typeof value === "string") return Number.parseInt(value, 10);
   return 0;
 }
-
-function blockedResult(
-  count: number,
-  requeueAttempt: number
-): RateLimitResult {
-  if (requeueAttempt >= MAX_REQUEUE_ATTEMPTS) {
-    return {
-      allowed: false,
-      currentCount: count,
-      remainingDMs: 0,
-      shouldRequeue: false,
-      requeueDelayMs: 0,
-      shouldSkip: true,
-      reserved: false,
-    };
-  }
-
-  return {
-    allowed: false,
-    currentCount: count,
-    remainingDMs: 0,
-    shouldRequeue: true,
-    requeueDelayMs: REQUEUE_DELAY_MS,
-    shouldSkip: false,
-    reserved: false,
-  };
-}
-
-/**
- * Check if an Instagram account is within its DM rate limit.
- *
- * Uses a Redis counter with a 1-hour TTL per account.
- * Key pattern: `rate:dm:{instagramAccountId}`
- *
- * @param instagramAccountId - The Instagram account ID to check
- * @param requeueAttempt - How many times this job has been requeued (0 = first attempt)
- * @returns Rate limit result with action recommendations
- */
-export async function checkRateLimit(
-  instagramAccountId: string,
-  requeueAttempt: number = 0
-): Promise<RateLimitResult> {
-  const client = getRedis();
-  const key = `rate:dm:${instagramAccountId}`;
-
-  const currentCount = await client.get(key);
-  const count = currentCount ? parseInt(currentCount, 10) : 0;
-
-  if (count >= RATE_LIMIT_MAX) {
-    // Over the limit
-    if (requeueAttempt >= MAX_REQUEUE_ATTEMPTS) {
-      // Exceeded max requeue attempts — skip this DM
-      return {
-        allowed: false,
-        currentCount: count,
-        remainingDMs: 0,
-        shouldRequeue: false,
-        requeueDelayMs: 0,
-        shouldSkip: true,
-        reserved: false,
-      };
-    }
-
-    return {
-      allowed: false,
-      currentCount: count,
-      remainingDMs: 0,
-      shouldRequeue: true,
-      requeueDelayMs: REQUEUE_DELAY_MS,
-      shouldSkip: false,
-      reserved: false,
-    };
-  }
-
-  return {
-    allowed: true,
-    currentCount: count,
-    remainingDMs: RATE_LIMIT_MAX - count,
-    shouldRequeue: false,
-    requeueDelayMs: 0,
-    shouldSkip: false,
-    reserved: false,
-  };
-}
-
-/**
- * Atomically reserve a DM send slot for an Instagram account.
- * This is the worker-safe path; it prevents concurrent jobs from all passing
- * the rate-limit check before any of them increments the Redis counter.
- */
-export async function reserveDMSlot(
-  instagramAccountId: string,
-  requeueAttempt: number = 0
-): Promise<RateLimitResult> {
-  const client = getRedis();
-  const key = `rate:dm:${instagramAccountId}`;
-
-  const result = await client.eval(
-    RESERVE_DM_SLOT_SCRIPT,
-    1,
-    key,
-    RATE_LIMIT_MAX,
-    RATE_LIMIT_WINDOW
-  );
-  const values = Array.isArray(result) ? result : [];
-  const allowedFlag = toScriptNumber(values[0]);
-  const count = toScriptNumber(values[1]);
-  const remaining = toScriptNumber(values[2]);
-
-  if (allowedFlag !== 1) {
-    return blockedResult(count, requeueAttempt);
-  }
-
-  return {
-    allowed: true,
-    currentCount: count,
-    remainingDMs: remaining,
-    shouldRequeue: false,
-    requeueDelayMs: 0,
-    shouldSkip: false,
-    reserved: true,
-  };
-}
-
-/**
- * Backwards-compatible helper for tests and admin scripts.
- * Prefer reserveDMSlot in workers.
- */
-export async function incrementDMCounter(
-  instagramAccountId: string
-): Promise<number> {
-  const result = await reserveDMSlot(instagramAccountId, MAX_REQUEUE_ATTEMPTS);
-  return result.currentCount;
-}
-
-/**
- * Get the current DM count for an Instagram account.
- */
-export async function getCurrentDMCount(
-  instagramAccountId: string
-): Promise<number> {
-  const client = getRedis();
-  const key = `rate:dm:${instagramAccountId}`;
-  const count = await client.get(key);
-  return count ? parseInt(count, 10) : 0;
-}
-
-/**
- * Reset the rate limiter for an account (useful for testing).
- */
-export async function resetRateLimit(
-  instagramAccountId: string
-): Promise<void> {
-  const client = getRedis();
-  const key = `rate:dm:${instagramAccountId}`;
-  await client.del(key);
-}
-
-// Export constants for use in tests
-export { RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, REQUEUE_DELAY_MS, MAX_REQUEUE_ATTEMPTS };
 
 /* ---------------------------------------------------------------------------
    Public replies on Threads and YouTube.
@@ -255,11 +188,11 @@ export async function reservePublicReplySlot(
     const ttl = await client.ttl(dayKey);
     return { allowed: false, retryInMs: Math.max(60, ttl) * 1000 };
   }
-  const hour = await client.eval(RESERVE_DM_SLOT_SCRIPT, 1, hourKey, cap.hour, 3600);
+  const hour = await client.eval(RESERVE_SLOT_SCRIPT, 1, hourKey, cap.hour, 3600);
   if (toScriptNumber(Array.isArray(hour) ? hour[0] : 0) !== 1) {
     const ttl = await client.ttl(hourKey);
     return { allowed: false, retryInMs: Math.max(60, ttl) * 1000 };
   }
-  await client.eval(RESERVE_DM_SLOT_SCRIPT, 1, dayKey, cap.day, 86400);
+  await client.eval(RESERVE_SLOT_SCRIPT, 1, dayKey, cap.day, 86400);
   return { allowed: true, retryInMs: 0 };
 }

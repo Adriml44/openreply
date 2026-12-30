@@ -1,136 +1,117 @@
 /**
- * Rate Limiter — Unit Tests
- *
- * Tests the hourly private-reply cap enforcement using mocked Redis.
- * Assertions derive from RATE_LIMIT_MAX so they survive a change to the cap.
+ * Private-message caps: how many can go out, how far apart, and when to stop.
  */
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
-const { mockGet, mockEval, mockDel } = vi.hoisted(() => ({
-  mockGet: vi.fn(),
-  mockEval: vi.fn(),
-  mockDel: vi.fn(),
-}));
+vi.mock("ioredis", async () => ({ default: (await import("./helpers/fake-redis")).FakeRedis }));
 
-vi.mock("ioredis", () => {
-  const MockRedis = vi.fn().mockImplementation(function (
-    this: Record<string, unknown>
-  ) {
-    this.get = mockGet;
-    this.eval = mockEval;
-    this.del = mockDel;
-    return this;
-  });
-  return { default: MockRedis };
-});
-
-vi.stubEnv("REDIS_URL", "redis://localhost:6379");
-
+import { clearFakeRedis } from "./helpers/fake-redis";
 import {
-  checkRateLimit,
-  incrementDMCounter,
+  clearDMFailures,
+  dmCaps,
+  DM_PAUSE_MS,
+  freeDMSlots,
+  noteDMFailure,
+  pauseDMs,
   reserveDMSlot,
-  RATE_LIMIT_MAX,
 } from "../lib/utils/rate-limiter";
 
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+
 beforeEach(() => {
-  vi.clearAllMocks();
+  clearFakeRedis();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2027-01-10T10:00:00Z"));
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
 });
 
-describe("checkRateLimit", () => {
-  it("should allow when count is below limit", async () => {
-    mockGet.mockResolvedValue("50");
+/** Ask every 20 seconds, like the worker, and note when each message went out. */
+async function insist(account: string, forMs: number): Promise<number[]> {
+  const sent: number[] = [];
+  const end = Date.now() + forMs;
+  while (Date.now() < end) {
+    if (await reserveDMSlot(account)) sent.push(Date.now());
+    vi.setSystemTime(Date.now() + 20_000);
+  }
+  return sent;
+}
+const mostWithin = (sent: number[], window: number) =>
+  Math.max(...sent.map((start) => sent.filter((at) => at >= start && at < start + window).length));
 
-    const result = await checkRateLimit("account_123");
-
-    expect(result.allowed).toBe(true);
-    expect(result.currentCount).toBe(50);
-    expect(result.remainingDMs).toBe(RATE_LIMIT_MAX - 50);
-    expect(result.shouldRequeue).toBe(false);
-    expect(result.shouldSkip).toBe(false);
-    expect(result.reserved).toBe(false);
+describe("dmCaps", () => {
+  it("is 30 an hour and 200 a day on Instagram unless the environment says otherwise", () => {
+    expect(dmCaps("ig1")).toEqual({ hour: 30, day: 200, spread: true });
+    vi.stubEnv("IG_DM_MAX_PER_HOUR", "10");
+    vi.stubEnv("IG_DM_MAX_PER_DAY", "50");
+    expect(dmCaps("ig1")).toEqual({ hour: 10, day: 50, spread: true });
   });
 
-  it("should allow when no previous count exists", async () => {
-    mockGet.mockResolvedValue(null);
-
-    const result = await checkRateLimit("account_123");
-
-    expect(result.allowed).toBe(true);
-    expect(result.currentCount).toBe(0);
-    expect(result.remainingDMs).toBe(RATE_LIMIT_MAX);
+  it("never goes over Meta's ceiling and ignores values that make no sense", () => {
+    vi.stubEnv("IG_DM_MAX_PER_HOUR", "5000");
+    expect(dmCaps("ig1").hour).toBe(750);
+    for (const wrong of ["", "0", "-3", "muchos"]) {
+      vi.stubEnv("IG_DM_MAX_PER_HOUR", wrong);
+      expect(dmCaps("ig1").hour).toBe(30);
+    }
   });
 
-  it("should deny when count reaches the limit", async () => {
-    mockGet.mockResolvedValue(String(RATE_LIMIT_MAX));
-
-    const result = await checkRateLimit("account_123");
-
-    expect(result.allowed).toBe(false);
-    expect(result.shouldRequeue).toBe(true);
-    expect(result.shouldSkip).toBe(false);
-  });
-
-  it("should skip after max requeue attempts", async () => {
-    mockGet.mockResolvedValue(String(RATE_LIMIT_MAX));
-
-    const result = await checkRateLimit("account_123", 3);
-
-    expect(result.allowed).toBe(false);
-    expect(result.shouldRequeue).toBe(false);
-    expect(result.shouldSkip).toBe(true);
+  it("leaves Facebook with Meta's own ceiling", () => {
+    expect(dmCaps("fb:1")).toMatchObject({ hour: 750, spread: false });
   });
 });
 
 describe("reserveDMSlot", () => {
-  it("should atomically reserve a slot when below the hourly cap", async () => {
-    mockEval.mockResolvedValue([1, 51, 139]);
-
-    const result = await reserveDMSlot("account_123");
-
-    expect(mockEval).toHaveBeenCalledWith(
-      expect.any(String),
-      1,
-      "rate:dm:account_123",
-      RATE_LIMIT_MAX,
-      3600
-    );
-    expect(result.allowed).toBe(true);
-    expect(result.reserved).toBe(true);
-    expect(result.currentCount).toBe(51);
-    expect(result.remainingDMs).toBe(139);
+  it("never passes 30 in any hour nor 200 in any 24 hours", async () => {
+    const sent = await insist("ig1", 48 * HOUR);
+    expect(mostWithin(sent, HOUR)).toBe(30);
+    expect(mostWithin(sent, 24 * HOUR)).toBe(200);
+    expect(sent.length).toBeGreaterThanOrEqual(390);
   });
 
-  it("should recommend requeue when the atomic reserve is denied", async () => {
-    mockEval.mockResolvedValue([0, RATE_LIMIT_MAX, 0]);
-
-    const result = await reserveDMSlot("account_123", 0);
-
-    expect(result.allowed).toBe(false);
-    expect(result.reserved).toBe(false);
-    expect(result.shouldRequeue).toBe(true);
-    expect(result.shouldSkip).toBe(false);
+  it("leaves at least a minute between two messages", async () => {
+    const sent = await insist("ig1", 3 * HOUR);
+    const gaps = sent.slice(1).map((at, i) => at - sent[i]);
+    expect(Math.min(...gaps)).toBeGreaterThanOrEqual(MINUTE);
+    expect(new Set(gaps).size).toBeGreaterThan(1);
   });
 
-  it("should skip after max requeue attempts", async () => {
-    mockEval.mockResolvedValue(["0", String(RATE_LIMIT_MAX), "0"]);
+  it("gives one slot when several comments ask at the same time", async () => {
+    const answers = await Promise.all(Array.from({ length: 5 }, () => reserveDMSlot("ig1")));
+    expect(answers.filter(Boolean)).toHaveLength(1);
+  });
 
-    const result = await reserveDMSlot("account_123", 3);
+  it("counts each account on its own", async () => {
+    expect(await reserveDMSlot("ig1")).toBe(true);
+    expect(await reserveDMSlot("ig2")).toBe(true);
+  });
 
-    expect(result.allowed).toBe(false);
-    expect(result.shouldRequeue).toBe(false);
-    expect(result.shouldSkip).toBe(true);
+  it("does not space out Facebook", async () => {
+    expect(await reserveDMSlot("fb:1")).toBe(true);
+    expect(await reserveDMSlot("fb:1")).toBe(true);
+    expect(await freeDMSlots("fb:1")).toBe(748);
   });
 });
 
-describe("incrementDMCounter", () => {
-  it("should use the atomic reservation path", async () => {
-    mockEval.mockResolvedValue([1, 51, 139]);
+describe("when Instagram refuses messages", () => {
+  it("stays quiet for 12 hours and then allows one", async () => {
+    await pauseDMs("ig1");
+    vi.setSystemTime(Date.now() + DM_PAUSE_MS - 1000);
+    expect(await reserveDMSlot("ig1")).toBe(false);
+    vi.setSystemTime(Date.now() + 2000);
+    expect(await freeDMSlots("ig1")).toBe(1);
+    expect(await reserveDMSlot("ig1")).toBe(true);
+  });
 
-    const count = await incrementDMCounter("account_123");
-
-    expect(mockEval).toHaveBeenCalled();
-    expect(count).toBe(51);
+  it("calls it a block at the fifth refusal in a row, and starts over after a delivery", async () => {
+    for (let i = 0; i < 4; i++) expect(await noteDMFailure("ig1")).toBe(false);
+    expect(await noteDMFailure("ig1")).toBe(true);
+    expect(await noteDMFailure("ig1")).toBe(true);
+    await clearDMFailures("ig1");
+    expect(await noteDMFailure("ig1")).toBe(false);
   });
 });

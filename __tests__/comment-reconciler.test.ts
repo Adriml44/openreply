@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-const { mockPrisma, mockQueueAdd, mockGetPlatformMedia, mockGetPlatformComments, mockGetUserMedia, mockGetRecentMediaComments } =
+const { mockPrisma, mockQueueAdd, mockGetPlatformMedia, mockGetPlatformComments, mockGetUserMedia, mockGetRecentMediaComments, mockWaitingAmong } =
   vi.hoisted(() => ({
     mockPrisma: {
       automation: { findMany: vi.fn() },
@@ -12,10 +12,12 @@ const { mockPrisma, mockQueueAdd, mockGetPlatformMedia, mockGetPlatformComments,
     mockGetPlatformComments: vi.fn(),
     mockGetUserMedia: vi.fn(),
     mockGetRecentMediaComments: vi.fn(),
+    mockWaitingAmong: vi.fn(),
   }));
 
 vi.mock("@/lib/db/client", () => ({ prisma: mockPrisma }));
 vi.mock("@/lib/queue/client", () => ({ getDMQueue: () => ({ add: mockQueueAdd }) }));
+vi.mock("@/lib/queue/waiting-room", () => ({ waitingAmong: mockWaitingAmong, MAX_DM_ATTEMPTS: 3 }));
 vi.mock("@/lib/meta/oauth", () => ({ decryptToken: (t: string) => `plain-${t}` }));
 vi.mock("@/lib/meta/client", () => ({
   getUserMedia: mockGetUserMedia,
@@ -92,5 +94,38 @@ describe("reconcileComments shared reads", () => {
     expect(mockGetPlatformMedia).toHaveBeenCalledTimes(1);
     expect(mockPrisma.operationalEvent.create).toHaveBeenCalledTimes(2);
     expect(mockQueueAdd).not.toHaveBeenCalled();
+  });
+});
+
+describe("reconcileComments and the waiting room", () => {
+  const igAccount = { id: "acc-ig", instagramId: "ig1", username: "cuenta", accessToken: "tok" };
+  const comment = (id: string) => ({ id, text: "link", timestamp: now, from: { id: `u-${id}`, username: id }, replies: { data: [] } });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockPrisma.dmLog.findMany.mockResolvedValue([]);
+    mockPrisma.operationalEvent.create.mockResolvedValue({});
+    mockQueueAdd.mockResolvedValue({});
+    mockGetUserMedia.mockResolvedValue([{ id: "m1" }]);
+    mockGetRecentMediaComments.mockResolvedValue([comment("c1"), comment("c2")]);
+    mockPrisma.automation.findMany.mockResolvedValue([{ ...campaign("a1", "link"), instagramAccount: igAccount }]);
+  });
+
+  it("leaves alone the comments that are already waiting for their turn", async () => {
+    mockWaitingAmong.mockResolvedValue(new Set(["c1"]));
+    await reconcileComments();
+    expect(mockWaitingAmong).toHaveBeenCalledWith("ig1", "m1", ["c1", "c2"]);
+    expect(mockQueueAdd.mock.calls.map((c) => c[1].commentId)).toEqual(["c2"]);
+    expect(mockQueueAdd.mock.calls[0][1].commentedAt).toBe(Date.parse(now));
+  });
+
+  it("counts as finished what was skipped or failed three times", async () => {
+    mockWaitingAmong.mockResolvedValue(new Set());
+    await reconcileComments();
+    expect(mockPrisma.dmLog.findMany.mock.calls[0][0].where.OR).toEqual([
+      { publicReplySentAt: { not: null } },
+      { status: { in: ["SKIPPED_DEDUP", "SKIPPED_RATE_LIMIT", "SKIPPED_PLAN_LIMIT"] } },
+      { status: "FAILED", attempts: { gte: 3 } },
+    ]);
   });
 });
