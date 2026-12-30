@@ -9,8 +9,6 @@ type Row = Record<string, unknown>;
 type Job = { name: string; data: Record<string, unknown>; id: string; attemptsMade: number };
 
 const fake = vi.hoisted(() => ({
-  logs: [] as Record<string, unknown>[],
-  campaigns: [] as Record<string, unknown>[],
   queue: [] as { name: string; data: Record<string, unknown>; id: string; attemptsMade: number }[],
   privates: [] as { commentId: string; at: number }[],
   publics: [] as { commentId: string; at: number }[],
@@ -34,45 +32,7 @@ vi.mock("bullmq", () => ({
   },
 }));
 
-vi.mock("@/lib/db/client", () => {
-  const matches = (row: Row, where: Row = {}): boolean =>
-    Object.entries(where).every(([key, wanted]) => {
-      if (key === "OR") return (wanted as Row[]).some((option) => matches(row, option));
-      if (key === "automationId_commentId") return matches(row, wanted as Row);
-      if (key === "instagramAccount") return true; // a single account in these tests
-      const value = row[key] ?? null;
-      if (wanted === null || typeof wanted !== "object") return value === wanted;
-      return Object.entries(wanted as Row).every(([op, x]) => {
-        if (op === "not") return value !== x;
-        if (op === "in") return (x as unknown[]).includes(value);
-        if (op === "gte") return (value as Date) >= (x as Date);
-        throw new Error(`Filter not supported by the stand-in: ${op}`);
-      });
-    });
-  const find = async ({ where }: { where: Row }) => fake.logs.find((row) => matches(row, where)) ?? null;
-  const change = (row: Row, data: Row) => {
-    for (const [key, value] of Object.entries(data)) {
-      const by = (value as { increment?: number } | null)?.increment;
-      row[key] = by ? Number(row[key]) + by : value;
-    }
-  };
-  return {
-    prisma: {
-      automation: { findMany: async () => fake.campaigns.filter((campaign) => campaign.isActive) },
-      dmLog: {
-        findUnique: find,
-        findFirst: find,
-        create: async ({ data }: { data: Row }) =>
-          void fake.logs.push({ attempts: 0, publicReplySentAt: null, createdAt: new Date(), ...data }),
-        update: async ({ where, data }: { where: Row; data: Row }) => change((await find({ where }))!, data),
-        updateMany: async ({ where, data }: { where: Row; data: Row }) =>
-          fake.logs.filter((row) => matches(row, where)).forEach((row) => change(row, data)),
-      },
-      instagramAccount: { findUnique: async () => ({ workspaceId: "ws" }) },
-      operationalEvent: { create: async () => ({}) },
-    },
-  };
-});
+vi.mock("@/lib/db/client", async () => ({ prisma: (await import("./helpers/fake-db")).prisma }));
 
 vi.mock("@/lib/meta/client", () => ({
   sendPrivateReply: async (_token: string, _account: string, commentId: string) => {
@@ -94,6 +54,7 @@ vi.mock("@/lib/billing/usage", () => ({
 }));
 vi.mock("@/lib/ops/worker-health", () => ({ recordWorkerAlert: async () => {} }));
 
+import { campaigns, logs } from "./helpers/fake-db";
 import { clearFakeRedis } from "./helpers/fake-redis";
 import { RateLimitError } from "../lib/meta/client";
 import { createDMWorker } from "../lib/queue/dm-worker";
@@ -140,7 +101,7 @@ const mostWithin = (sent: { at: number }[], window: number) =>
 
 beforeEach(() => {
   clearFakeRedis();
-  fake.logs.length = fake.campaigns.length = fake.queue.length = fake.privates.length = fake.publics.length = 0;
+  logs.length = campaigns.length = fake.queue.length = fake.privates.length = fake.publics.length = 0;
   fake.refuse = null;
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2027-01-10T10:00:00Z"));
@@ -154,7 +115,7 @@ afterEach(() => {
 
 describe("a viral reel", () => {
   it("2,434 comments in a day: caps kept, nobody twice, no broken promises, the rest closed after 6 days", async () => {
-    fake.campaigns.push(campaign("reel"));
+    campaigns.push(campaign("reel"));
     const total = 2434;
     const every = DAY / total;
     let next = 0;
@@ -173,7 +134,7 @@ describe("a viral reel", () => {
     expect(fake.publics.map((reply) => reply.commentId)).toEqual(fake.privates.map((dm) => dm.commentId));
 
     // Everybody ends up either answered or closed with a reason.
-    const count = (status: string) => fake.logs.filter((log) => log.status === status).length;
+    const count = (status: string) => logs.filter((log) => log.status === status).length;
     expect(count("SENT")).toBe(fake.privates.length);
     expect(count("SENT") + count("SKIPPED_RATE_LIMIT")).toBe(total);
     console.info(`Answered ${count("SENT")} of ${total}; most in an hour ${mostWithin(fake.privates, HOUR)}, in a day ${mostWithin(fake.privates, DAY)}`);
@@ -182,7 +143,7 @@ describe("a viral reel", () => {
 
 describe("the waiting room", () => {
   it("sends to the newest comment first", async () => {
-    fake.campaigns.push(campaign("reel"));
+    campaigns.push(campaign("reel"));
     for (const n of [1, 2, 3]) {
       await parkComment(comment(n));
       vi.setSystemTime(Date.now() + MINUTE);
@@ -193,7 +154,7 @@ describe("the waiting room", () => {
 
   it("holds a paused campaign without blocking the others, and resumes it later", async () => {
     const paused = campaign("old", { isActive: false });
-    fake.campaigns.push(paused, campaign("reel"));
+    campaigns.push(paused, campaign("reel"));
     await parkComment(comment(1, "reel"));
     vi.setSystemTime(Date.now() + MINUTE);
     await parkComment(comment(2, "old"));
@@ -208,7 +169,7 @@ describe("the waiting room", () => {
   });
 
   it("during a block tries once every 12 hours, says nothing in public, and picks up afterwards", async () => {
-    fake.campaigns.push(campaign("reel"));
+    campaigns.push(campaign("reel"));
     let tries = 0;
     fake.refuse = () => {
       tries += 1;
@@ -217,7 +178,7 @@ describe("the waiting room", () => {
     await pass(DAY, (since) => (since < 10 * 20_000 ? [since / 20_000] : []));
     expect(tries).toBeLessThanOrEqual(3);
     expect(fake.publics).toHaveLength(0);
-    expect(fake.logs.every((log) => log.status === "PENDING")).toBe(true);
+    expect(logs.every((log) => log.status === "PENDING")).toBe(true);
 
     fake.refuse = null;
     await pass(13 * HOUR);
@@ -226,7 +187,7 @@ describe("the waiting room", () => {
   });
 
   it("answers someone who comments twice only once, even if the first is still waiting", async () => {
-    fake.campaigns.push(campaign("reel"));
+    campaigns.push(campaign("reel"));
     fake.queue.push({ name: "process-comment", data: comment(0), id: "a", attemptsMade: 0 });
     await drain(); // takes the slot
     for (const n of [1, 2]) {
@@ -238,12 +199,12 @@ describe("the waiting room", () => {
   });
 
   it("closes what never got its turn", async () => {
-    fake.campaigns.push(campaign("reel", { isActive: false }));
-    fake.logs.push({ automationId: "auto_reel", commentId: "c1", status: "PENDING" });
+    campaigns.push(campaign("reel", { isActive: false }));
+    logs.push({ automationId: "auto_reel", commentId: "c1", status: "PENDING" });
     await parkComment(comment(1));
     vi.setSystemTime(Date.now() + MAX_WAIT_MS + 1000);
     await releaseWaitingComments();
-    expect(fake.logs[0].status).toBe("SKIPPED_RATE_LIMIT");
+    expect(logs[0].status).toBe("SKIPPED_RATE_LIMIT");
     expect(await waitingAmong("ig1", "reel", ["c1"])).toEqual(new Set());
   });
 });

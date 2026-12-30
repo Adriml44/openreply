@@ -8,13 +8,14 @@ vi.mock("ioredis", async () => ({ default: (await import("./helpers/fake-redis")
 
 import { clearFakeRedis } from "./helpers/fake-redis";
 import {
-  clearDMFailures,
-  dmCaps,
+  clearFailures,
+  capsFor,
   DM_PAUSE_MS,
-  freeDMSlots,
-  noteDMFailure,
-  pauseDMs,
-  reserveDMSlot,
+  freeSlots,
+  noteFailure,
+  pauseSends,
+  reserveSlot,
+  publicLane,
 } from "../lib/utils/rate-limiter";
 
 const MINUTE = 60_000;
@@ -35,7 +36,7 @@ async function insist(account: string, forMs: number): Promise<number[]> {
   const sent: number[] = [];
   const end = Date.now() + forMs;
   while (Date.now() < end) {
-    if (await reserveDMSlot(account)) sent.push(Date.now());
+    if (await reserveSlot(account)) sent.push(Date.now());
     vi.setSystemTime(Date.now() + 20_000);
   }
   return sent;
@@ -43,29 +44,43 @@ async function insist(account: string, forMs: number): Promise<number[]> {
 const mostWithin = (sent: number[], window: number) =>
   Math.max(...sent.map((start) => sent.filter((at) => at >= start && at < start + window).length));
 
-describe("dmCaps", () => {
+describe("capsFor", () => {
   it("is 30 an hour and 200 a day on Instagram unless the environment says otherwise", () => {
-    expect(dmCaps("ig1")).toEqual({ hour: 30, day: 200, spread: true });
+    expect(capsFor("ig1")).toEqual({ hour: 30, day: 200, spread: true });
     vi.stubEnv("IG_DM_MAX_PER_HOUR", "10");
     vi.stubEnv("IG_DM_MAX_PER_DAY", "50");
-    expect(dmCaps("ig1")).toEqual({ hour: 10, day: 50, spread: true });
+    expect(capsFor("ig1")).toEqual({ hour: 10, day: 50, spread: true });
   });
 
   it("never goes over Meta's ceiling and ignores values that make no sense", () => {
     vi.stubEnv("IG_DM_MAX_PER_HOUR", "5000");
-    expect(dmCaps("ig1").hour).toBe(750);
+    expect(capsFor("ig1").hour).toBe(750);
     for (const wrong of ["", "0", "-3", "muchos"]) {
       vi.stubEnv("IG_DM_MAX_PER_HOUR", wrong);
-      expect(dmCaps("ig1").hour).toBe(30);
+      expect(capsFor("ig1").hour).toBe(30);
     }
   });
 
   it("leaves Facebook with Meta's own ceiling", () => {
-    expect(dmCaps("fb:1")).toMatchObject({ hour: 750, spread: false });
+    expect(capsFor("fb:1")).toMatchObject({ hour: 750, spread: false });
   });
 });
 
-describe("reserveDMSlot", () => {
+describe("public replies", () => {
+  it("have their own caps, spread out, on every network", () => {
+    expect(capsFor(publicLane("th:1"))).toEqual({ hour: 30, day: 200, spread: true });
+    expect(capsFor(publicLane("yt:1"))).toEqual({ hour: 12, day: 80, spread: true });
+    expect(capsFor(publicLane("fb:1"))).toEqual({ hour: 60, day: 600, spread: true });
+  });
+
+  it("do not use up the private ones of the same account", async () => {
+    expect(await reserveSlot(publicLane("fb:1"))).toBe(true);
+    expect(await reserveSlot(publicLane("fb:1"))).toBe(false);
+    expect(await freeSlots("fb:1")).toBe(750);
+  });
+});
+
+describe("reserveSlot", () => {
   it("never passes 30 in any hour nor 200 in any 24 hours", async () => {
     const sent = await insist("ig1", 48 * HOUR);
     expect(mostWithin(sent, HOUR)).toBe(30);
@@ -81,37 +96,37 @@ describe("reserveDMSlot", () => {
   });
 
   it("gives one slot when several comments ask at the same time", async () => {
-    const answers = await Promise.all(Array.from({ length: 5 }, () => reserveDMSlot("ig1")));
+    const answers = await Promise.all(Array.from({ length: 5 }, () => reserveSlot("ig1")));
     expect(answers.filter(Boolean)).toHaveLength(1);
   });
 
   it("counts each account on its own", async () => {
-    expect(await reserveDMSlot("ig1")).toBe(true);
-    expect(await reserveDMSlot("ig2")).toBe(true);
+    expect(await reserveSlot("ig1")).toBe(true);
+    expect(await reserveSlot("ig2")).toBe(true);
   });
 
   it("does not space out Facebook", async () => {
-    expect(await reserveDMSlot("fb:1")).toBe(true);
-    expect(await reserveDMSlot("fb:1")).toBe(true);
-    expect(await freeDMSlots("fb:1")).toBe(748);
+    expect(await reserveSlot("fb:1")).toBe(true);
+    expect(await reserveSlot("fb:1")).toBe(true);
+    expect(await freeSlots("fb:1")).toBe(748);
   });
 });
 
 describe("when Instagram refuses messages", () => {
   it("stays quiet for 12 hours and then allows one", async () => {
-    await pauseDMs("ig1");
+    await pauseSends("ig1");
     vi.setSystemTime(Date.now() + DM_PAUSE_MS - 1000);
-    expect(await reserveDMSlot("ig1")).toBe(false);
+    expect(await reserveSlot("ig1")).toBe(false);
     vi.setSystemTime(Date.now() + 2000);
-    expect(await freeDMSlots("ig1")).toBe(1);
-    expect(await reserveDMSlot("ig1")).toBe(true);
+    expect(await freeSlots("ig1")).toBe(1);
+    expect(await reserveSlot("ig1")).toBe(true);
   });
 
   it("calls it a block at the fifth refusal in a row, and starts over after a delivery", async () => {
-    for (let i = 0; i < 4; i++) expect(await noteDMFailure("ig1")).toBe(false);
-    expect(await noteDMFailure("ig1")).toBe(true);
-    expect(await noteDMFailure("ig1")).toBe(true);
-    await clearDMFailures("ig1");
-    expect(await noteDMFailure("ig1")).toBe(false);
+    for (let i = 0; i < 4; i++) expect(await noteFailure("ig1")).toBe(false);
+    expect(await noteFailure("ig1")).toBe(true);
+    expect(await noteFailure("ig1")).toBe(true);
+    await clearFailures("ig1");
+    expect(await noteFailure("ig1")).toBe(false);
   });
 });

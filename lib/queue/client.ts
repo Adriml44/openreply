@@ -29,7 +29,6 @@ export interface ProcessCommentJob {
   commenterId: string;
   commenterName?: string;
   mediaId: string;
-  requeueAttempt?: number;
   // When the comment was written (ms). Whoever waits for a slot is ordered by it.
   commentedAt?: number;
   // Which path enqueued this comment. Recorded in the shared ProcessedComment

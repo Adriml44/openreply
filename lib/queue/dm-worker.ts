@@ -28,15 +28,15 @@ import {
 import { decryptToken } from "@/lib/meta/oauth";
 import { matchCampaignComment, matchKeywords } from "@/lib/utils/keyword-matcher";
 import {
-  clearDMFailures,
-  dmCaps,
-  noteDMFailure,
-  pauseDMs,
-  reserveDMSlot,
-  reservePublicReplySlot,
+  capsFor,
+  clearFailures,
+  noteFailure,
+  pauseSends,
+  publicLane,
+  reserveSlot,
 } from "@/lib/utils/rate-limiter";
 import { MAX_DM_ATTEMPTS, parkComment } from "./waiting-room";
-import { isAnonymousCommenter, platformOf, supportsDm } from "@/lib/social/ids";
+import { isAnonymousCommenter, isPublicOnly, platformOf } from "@/lib/social/ids";
 import { notifyCrmLead } from "@/lib/crm";
 import {
   releaseWorkspaceDMReservation,
@@ -81,16 +81,16 @@ function isTemplateRejection(error: unknown): boolean {
 }
 
 /**
- * Is Instagram refusing messages for the whole account, not just this one? Either
+ * Is the network refusing us for the whole account, not just this one? Either
  * it says so (RateLimitError) or it rejects several people in a row. Rejections
  * about one person, and an expired token, say nothing about a block.
  */
-async function isAccountRefused(accountId: string, error: unknown): Promise<boolean> {
+async function isAccountRefused(lane: string, error: unknown): Promise<boolean> {
   if (error instanceof RateLimitError) return true;
   if (error instanceof TokenExpiredError) return false;
   const message = error instanceof Error ? error.message : "";
   if (NON_TEMPLATE_REJECTIONS.some((pattern) => pattern.test(message))) return false;
-  return noteDMFailure(accountId);
+  return noteFailure(lane);
 }
 
 type WorkerTrackedLink = {
@@ -220,7 +220,13 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     commenterName,
     mediaId,
   } = job.data;
-  const requeueAttempt = job.data.requeueAttempt ?? 0;
+  const publicOnly = isPublicOnly(instagramAccountId, commenterId);
+  const lane = publicOnly ? publicLane(instagramAccountId) : instagramAccountId;
+
+  // Public replies over the cap used to wait as delayed jobs, and the sweep added
+  // the same comments again every few minutes. Those leftovers carry no date:
+  // drop them all. Whatever is still recent, the sweep brings back once.
+  if (publicOnly && job.data.commentedAt === undefined) return;
 
   const automations = await prisma.automation.findMany({
     where: {
@@ -339,13 +345,14 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     const platform = platformOf(instagramAccountId);
     // Unnamed Facebook commenters can't be messaged: public reply only.
     const anonymous = isAnonymousCommenter(commenterId);
-    const publicOnly = !supportsDm(platform) || anonymous;
 
     /* Anti-spam: one answer per person per campaign every 24 h. Someone who
        comments «LINK» five times gets one reply, not five — repeated identical
        replies to the same user are what gets accounts flagged. Someone already
-       waiting for a slot counts too, however long the wait. */
+       waiting for a slot counts too, however long the wait, and so does whoever
+       was answered while this comment waited. */
     if (!existingLog) {
+      const answeredSince = Math.min(Date.now() - 24 * 60 * 60 * 1000, job.data.commentedAt ?? Infinity);
       const recent = await prisma.dmLog.findFirst({
         where: {
           automationId: automation.id,
@@ -355,7 +362,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           OR: [
             { status: "PENDING" },
             {
-              createdAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+              createdAt: { gte: new Date(answeredSince) },
               OR: [{ status: "SENT" }, { publicReplySentAt: { not: null } }],
             },
           ],
@@ -374,13 +381,11 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       }
     }
 
-    /* Threads and YouTube: public replies only, under conservative caps. Over
-       the cap the comment waits and is retried later instead of being dropped. */
+    /* Public replies only, under conservative caps. Over the cap the comment
+       waits for its turn instead of being dropped. */
     if (publicOnly && automation.publicReplyEnabled && !existingLog?.publicReplySentAt) {
-      const slot = await reservePublicReplySlot(instagramAccountId, platform);
-      if (!slot.allowed) {
-        await getDMQueue().add("process-comment", { ...job.data, requeueAttempt: requeueAttempt + 1 },
-          { delay: slot.retryInMs + Math.floor(Math.random() * 120_000) });
+      if (!(await reserveSlot(lane))) {
+        await parkComment(job.data);
         continue;
       }
     }
@@ -460,8 +465,10 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
             data: { publicReplyError: formatError(error) },
           })
           .catch(() => {});
-        if (!publicOnly && error instanceof RateLimitError) {
-          await pauseDMs(instagramAccountId);
+        // Where the public reply is everything, several refusals in a row (no
+        // quota left, account restricted) stop it too.
+        if (publicOnly ? await isAccountRefused(lane, error) : error instanceof RateLimitError) {
+          await pauseSends(lane);
         }
       }
     };
@@ -478,8 +485,9 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         where: { automationId_commentId: { automationId: automation.id, commentId } },
         data: ok
           ? { status: "SENT", dmSentAt: log!.publicReplySentAt, errorMessage: null }
-          : { status: "FAILED", errorMessage: log?.publicReplyError ?? (automation.publicReplyEnabled ? "Public reply failed" : "This network has no DMs: turn on the public reply") },
+          : { status: "FAILED", attempts: { increment: 1 }, errorMessage: log?.publicReplyError ?? (automation.publicReplyEnabled ? "Public reply failed" : "This network has no DMs: turn on the public reply") },
       });
+      if (ok) await clearFailures(lane).catch(() => {});
       if (ok && !anonymous) void notifyCrmLead({ automationName: automation.name, platform, commenterName, commenterId, commentText });
       continue;
     }
@@ -540,7 +548,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
 
     // Hands the comment to the waiting room and says why in the log.
     const waitForTurn = async (reason: string) => {
-      await parkComment({ ...job.data, requeueAttempt: 0 });
+      await parkComment(job.data);
       await prisma.dmLog.update({
         where: {
           automationId_commentId: { automationId: automation.id, commentId },
@@ -555,7 +563,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
 
     let hasSlot: boolean;
     try {
-      hasSlot = await reserveDMSlot(instagramAccountId);
+      hasSlot = await reserveSlot(instagramAccountId);
     } catch (error) {
       await releaseWorkspaceDMReservation(
         automation.workspaceId,
@@ -581,7 +589,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         automation.workspaceId,
         usage.periodStart
       );
-      const caps = dmCaps(instagramAccountId);
+      const caps = capsFor(instagramAccountId);
       await waitForTurn(
         `Waiting for its turn (up to ${caps.hour} an hour and ${caps.day} a day)`
       );
@@ -725,7 +733,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       );
 
       if (await isAccountRefused(instagramAccountId, error)) {
-        await pauseDMs(instagramAccountId);
+        await pauseSends(instagramAccountId);
         await waitForTurn(`Instagram is refusing messages, trying again later: ${formatError(error)}`);
         await recordWorkerFailure(job, new Error(`Messages paused for 12 hours, Instagram is refusing them: ${formatError(error)}`));
         continue;
@@ -748,7 +756,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     }
 
     // Delivered: Instagram is accepting messages, and now the reply can say so.
-    await clearDMFailures(instagramAccountId).catch(() => {});
+    await clearFailures(instagramAccountId).catch(() => {});
     await postPublicReply();
   }
 }

@@ -53,6 +53,11 @@ export function isAnonymousCommenter(id: string | null | undefined): boolean {
   return Boolean(id?.startsWith("fb:anon-"));
 }
 
+/** Nobody to message: the public reply is the whole answer. */
+export function isPublicOnly(accountId: string, commenterId: string): boolean {
+  return !supportsDm(platformOf(accountId)) || isAnonymousCommenter(commenterId);
+}
+
 /** Only Instagram tells us whether someone follows the account. */
 export function canVerifyFollow(platform: Platform): boolean {
   return platform === "INSTAGRAM";
