@@ -32,8 +32,8 @@
  */
 
 import { prisma } from "@/lib/db/client";
-import { getDMQueue } from "@/lib/queue/client";
-import { MAX_DM_ATTEMPTS, waitingAmong } from "@/lib/queue/waiting-room";
+import { getDMQueue, type ProcessCommentJob } from "@/lib/queue/client";
+import { MAX_DM_ATTEMPTS, parkComment, waitingAmong } from "@/lib/queue/waiting-room";
 import {
   getRecentMediaComments,
   getUserMedia,
@@ -42,7 +42,7 @@ import {
 } from "@/lib/meta/client";
 import { decryptToken } from "@/lib/meta/oauth";
 import { matchCampaignComment } from "@/lib/utils/keyword-matcher";
-import { isAnonymousCommenter, platformOf, supportsDm } from "@/lib/social/ids";
+import { isPublicOnly, platformOf } from "@/lib/social/ids";
 import { getPlatformComments, getPlatformMedia } from "@/lib/social/platforms";
 
 // Only consider comments from the last few days — older ones are outside
@@ -200,7 +200,6 @@ async function sweepCampaign(
   if (mediaIds.length === 0) return stat;
 
   const queue = getDMQueue();
-  const publicOnly = !supportsDm(platformOf(account.instagramId));
 
   for (const mediaId of mediaIds) {
     let comments: InstagramComment[];
@@ -259,9 +258,7 @@ async function sweepCampaign(
       select: { commentId: true },
     });
     const handledSet = new Set(handled.map((h) => h.commentId));
-    const waiting = publicOnly
-      ? new Set<string>()
-      : await waitingAmong(account.instagramId, mediaId, needsAction.map((c) => c.id));
+    const waiting = await waitingAmong(account.instagramId, mediaId, needsAction.map((c) => c.id));
 
     // Oldest first, so whoever commented earliest gets answered first, capped.
     const fresh = needsAction
@@ -270,12 +267,7 @@ async function sweepCampaign(
       .slice(0, MAX_NEW_PER_SWEEP);
 
     for (const c of fresh) {
-      // No deterministic jobId here: a retained completed/failed job from an
-      // earlier sweep would otherwise be treated as a duplicate and silently
-      // drop this add, so the comment would never be retried. Dedup is handled
-      // above (owner-reply + DmLog guards) and the worker is idempotent
-      // (publicReplySentAt / SENT), so re-processing a comment is safe.
-      await queue.add("process-comment", {
+      const job: ProcessCommentJob = {
         instagramAccountId: account.instagramId,
         commentId: c.id,
         commentText: c.text ?? "",
@@ -284,10 +276,19 @@ async function sweepCampaign(
         mediaId,
         commentedAt: Date.parse(c.timestamp) || Date.now(),
         source: "POLLING",
-      }, publicOnly || isAnonymousCommenter(c.from!.id)
-        // Public replies (Threads, YouTube, unnamed Facebook commenters) go out spread over a few minutes, like a person answering.
-        ? { delay: 30_000 + Math.floor(Math.random() * 150_000) * (stat.enqueued + 1) }
-        : undefined);
+      };
+      if (isPublicOnly(account.instagramId, c.from!.id)) {
+        // Straight to the waiting room, which lets them out one by one, like a
+        // person answering, and knows each comment only once.
+        await parkComment(job);
+      } else {
+        // No deterministic jobId here: a retained completed/failed job from an
+        // earlier sweep would otherwise be treated as a duplicate and silently
+        // drop this add, so the comment would never be retried. Dedup is handled
+        // above (owner-reply + DmLog guards) and the worker is idempotent
+        // (publicReplySentAt / SENT), so re-processing a comment is safe.
+        await queue.add("process-comment", job);
+      }
       stat.enqueued += 1;
     }
   }

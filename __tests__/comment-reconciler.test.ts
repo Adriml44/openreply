@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-const { mockPrisma, mockQueueAdd, mockGetPlatformMedia, mockGetPlatformComments, mockGetUserMedia, mockGetRecentMediaComments, mockWaitingAmong } =
+const { mockPrisma, mockQueueAdd, mockGetPlatformMedia, mockGetPlatformComments, mockGetUserMedia, mockGetRecentMediaComments, mockWaitingAmong, mockParkComment } =
   vi.hoisted(() => ({
     mockPrisma: {
       automation: { findMany: vi.fn() },
@@ -13,11 +13,12 @@ const { mockPrisma, mockQueueAdd, mockGetPlatformMedia, mockGetPlatformComments,
     mockGetUserMedia: vi.fn(),
     mockGetRecentMediaComments: vi.fn(),
     mockWaitingAmong: vi.fn(),
+    mockParkComment: vi.fn(),
   }));
 
 vi.mock("@/lib/db/client", () => ({ prisma: mockPrisma }));
 vi.mock("@/lib/queue/client", () => ({ getDMQueue: () => ({ add: mockQueueAdd }) }));
-vi.mock("@/lib/queue/waiting-room", () => ({ waitingAmong: mockWaitingAmong, MAX_DM_ATTEMPTS: 3 }));
+vi.mock("@/lib/queue/waiting-room", () => ({ waitingAmong: mockWaitingAmong, parkComment: mockParkComment, MAX_DM_ATTEMPTS: 3 }));
 vi.mock("@/lib/meta/oauth", () => ({ decryptToken: (t: string) => `plain-${t}` }));
 vi.mock("@/lib/meta/client", () => ({
   getUserMedia: mockGetUserMedia,
@@ -58,6 +59,7 @@ describe("reconcileComments shared reads", () => {
     mockPrisma.dmLog.findMany.mockResolvedValue([]);
     mockPrisma.operationalEvent.create.mockResolvedValue({});
     mockQueueAdd.mockResolvedValue({});
+    mockWaitingAmong.mockResolvedValue(new Set());
     mockGetPlatformMedia.mockResolvedValue([{ id: "yt:v1" }, { id: "yt:v2" }]);
     mockGetPlatformComments.mockImplementation(async (_acc: string, _tok: string, mediaId: string) =>
       mediaId === "yt:v1"
@@ -81,8 +83,10 @@ describe("reconcileComments shared reads", () => {
     expect(mockGetPlatformMedia).toHaveBeenCalledTimes(1);
     expect(mockGetPlatformComments).toHaveBeenCalledTimes(2); // one per video, not per campaign
     // Each campaign still gets its own matches.
-    const enqueued = mockQueueAdd.mock.calls.map((c) => c[1].commentId).sort();
+    const enqueued = mockParkComment.mock.calls.map((c) => c[0].commentId).sort();
     expect(enqueued).toEqual(["yt:c1", "yt:c2"]);
+    // Public replies wait for their turn; none goes straight to the queue.
+    expect(mockQueueAdd).not.toHaveBeenCalled();
   });
 
   it("shares a failed read instead of retrying it for every campaign", async () => {

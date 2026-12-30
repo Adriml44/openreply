@@ -19,18 +19,20 @@ clave y el nombre son comunes.
 - **Threads y YouTube:** al menos **3 respuestas distintas** que rotan; salen
   repartidas en varios minutos, como si contestara una persona; tope de
   30/hora y 200/día en Threads y de 12/hora y 80/día en YouTube (muy por debajo
-  de sus límites reales). Lo que pase del tope espera, no se pierde.
+  de sus límites reales). En Facebook, 60/hora y 600/día para quien comenta sin
+  que se vea su nombre.
 - **Instagram:** como mucho **30 mensajes a la hora y 200 al día**, separados
   entre uno y dos minutos. Meta permite 750 a la hora, pero puede bloquear los
   mensajes de una cuenta con muchos menos. Se cambia con
   `IG_DM_MAX_PER_HOUR` e `IG_DM_MAX_PER_DAY`, en el worker de Railway. No cuentan
   los mensajes a quien pulsa un botón o escribe primero.
-- **Quien no cabe, espera:** hasta 6 días, y sale antes quien ha comentado hace
-  menos. Meta solo deja contestar en privado durante 7 días.
+- **Quien no cabe, espera,** en todas las redes: hasta 6 días, una sola vez por
+  comentario, y sale antes quien ha comentado hace menos. Meta solo deja
+  contestar en privado durante 7 días.
 - **La respuesta pública sale después del privado**, solo si ha llegado: nunca
   promete un mensaje que no sale.
-- **Si Instagram rechaza los mensajes** (lo dice, o falla cinco veces seguidas),
-  la cuenta para 12 horas y luego prueba con uno.
+- **Si una red rechaza los envíos** (lo dice, o falla cinco veces seguidas), esa
+  cuenta para 12 horas y luego prueba con uno.
 - **Facebook:** el tope de Meta (750 DMs/hora).
 - **Instagram y Facebook:** una sola respuesta privada por comentario (lo exige
   Meta), nunca a tus propios comentarios ni a respuestas de comentarios.
